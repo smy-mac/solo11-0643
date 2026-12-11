@@ -6,6 +6,9 @@ import os
 import stat
 
 from .core import BLOCK, LexiconError, PackLoader, RawBuilder
+from .handoff import HandoffLoader, HandoffPacker
+
+HANDOFF_MODES = ('handoff', 'receive')
 
 
 @contextmanager
@@ -51,7 +54,7 @@ def _target(name, parent, source_info):
 
 def publish(mode, source, output, chunk_size=BLOCK, before_replace=None):
     """Transcode a stable source stream into a validated, atomic local output."""
-    if mode not in ('encode', 'decode'):
+    if mode not in ('encode', 'decode') + HANDOFF_MODES:
         raise LexiconError('mode')
     directory, name = os.path.split(os.fspath(output))
     if name in ('', '.', '..') or name.startswith('.mld-'):
@@ -113,7 +116,7 @@ def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_si
                         restored.length != builder.offset or graph.count != built.count):
                     raise LexiconError('stage-verification')
                 digest = graph.digest
-            else:
+            elif mode == 'decode':
                 loader = PackLoader(stage.write)
                 graph = loader.read(source, chunk_size)
                 stage.flush()
@@ -123,6 +126,32 @@ def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_si
                 length, digest = loader.restoration
                 if (verifier.offset, verifier.input_hash.hexdigest(), rebuilt.count) != (length, digest, graph.count):
                     raise LexiconError('stage-verification')
+            elif mode == 'handoff':
+                packer = HandoffPacker(stage.write)
+                packed = packer.read(source, chunk_size)
+                stage.flush()
+                stage.seek(0)
+                restored = _DigestSink()
+                received = HandoffLoader(restored.write).read(stage, chunk_size)
+                if (restored.digest.digest() != packer.input_hash.digest() or
+                        restored.length != packer.offset or
+                        received['words'] != packed['words'] or
+                        restored.length != received['restored_bytes']):
+                    raise LexiconError('stage-verification')
+                graph = None
+                digest = restored.digest.hexdigest()
+            else:  # receive: MLH1 -> MLR1, independently re-checked by re-packing
+                loader = HandoffLoader(stage.write)
+                received = loader.read(source, chunk_size)
+                stage.flush()
+                stage.seek(0)
+                verifier = HandoffPacker()
+                repacked = verifier.read(stage, chunk_size)
+                length, digest = loader.restoration
+                if (verifier.offset, verifier.input_hash.hexdigest(), repacked['words']) != (
+                        length, digest, received['words']):
+                    raise LexiconError('stage-verification')
+                graph = None
             stage.flush()
             os.fsync(stage.fileno())
         if hook is not None:
@@ -139,7 +168,9 @@ def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_si
             if replaced or _stat(temp_name, parent) is None:
                 raise LexiconError('publication-unconfirmed') from exc
             raise
-        return summary(graph) | {'output_sha256': digest}
+        if graph is not None:
+            return summary(graph) | {'output_sha256': digest}
+        return {'words': received['words'], 'output_sha256': digest}
     finally:
         if not replaced:
             try:

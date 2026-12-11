@@ -41,10 +41,10 @@ def _deadline(_signal, _frame):
 def main():
     parser = argparse.ArgumentParser(prog='minimal_lexicon_dag')
     commands = parser.add_subparsers(dest='mode', required=True)
-    for name in ('encode', 'decode', 'verify', 'lookup', 'prefix', 'select'):
+    for name in ('encode', 'decode', 'verify', 'lookup', 'prefix', 'select', 'handoff', 'receive'):
         sub = commands.add_parser(name)
         sub.add_argument('input')
-        if name in ('encode', 'decode'):
+        if name in ('encode', 'decode', 'handoff', 'receive'):
             sub.add_argument('-o', '--output', required=True)
         if name in ('lookup', 'prefix'):
             sub.add_argument('hex')
@@ -57,7 +57,7 @@ def main():
     signal.setitimer(signal.ITIMER_REAL, 90)
     try:
         with open_input(args.input, sys.stdin.buffer) as source:
-            if args.mode in ('encode', 'decode'):
+            if args.mode in ('encode', 'decode', 'handoff', 'receive'):
                 hook = _test_barrier if os.environ.get('MLD_TEST_BARRIER') == '1' else None
                 result = publish(args.mode, source, args.output, before_replace=hook)
             else:
