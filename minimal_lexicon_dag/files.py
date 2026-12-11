@@ -5,7 +5,8 @@ from hashlib import sha256
 import os
 import stat
 
-from .core import BLOCK, LexiconError, PackLoader, RawBuilder
+from .compact import CompactMlrVerify, CompactPackReader, CompactRawReader, HashSink
+from .core import BLOCK, LexiconError
 
 
 @contextmanager
@@ -85,43 +86,54 @@ def publish(mode, source, output, chunk_size=BLOCK, before_replace=None):
         os.close(parent)
 
 
-class _DigestSink:
-    def __init__(self):
-        self.digest = sha256()
-        self.length = 0
-
-    def write(self, data):
-        self.digest.update(data)
-        self.length += len(data)
-        return len(data)
-
-
 def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_size, hook):
     fd = os.open(temp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                  0o600, dir_fd=parent)
     replaced = False
+    graph = None
+    digest = None
     try:
         with os.fdopen(fd, 'w+b') as stage:
             if mode == 'encode':
-                builder = RawBuilder(stage.write)
+                # Stream the source MLR1 into the compact canonical builder;
+                # it writes the byte-frozen MLD1 straight to the stage.
+                builder = CompactRawReader(stage.write)
                 built = builder.read(source, chunk_size)
+                source_length = builder.offset
+                source_digest = builder.input_hash.hexdigest()
+                source_count = built.count
+                # The intern tables are no longer needed; release them before
+                # the independent readback pass so the two graphs never coexist.
+                builder.interned.clear()
+                del builder
                 stage.flush()
                 stage.seek(0)
-                restored = _DigestSink()
-                graph = PackLoader(restored.write).read(stage, chunk_size)
-                if (restored.digest.digest() != builder.input_hash.digest() or
-                        restored.length != builder.offset or graph.count != built.count):
+                # Read back the actual pending MLD1, fully validate it and
+                # restore MLR1 through the compact graph while hashing.  Any
+                # word/payload change (even in a still-parseable stage) makes
+                # the restored digest/count disagree with the source.
+                restored = HashSink()
+                graph = CompactPackReader(restored.write).read(stage, chunk_size)
+                if (restored.digest.hexdigest() != source_digest or
+                        restored.length != source_length or graph.count != source_count):
                     raise LexiconError('stage-verification')
                 digest = graph.digest
             else:
-                loader = PackLoader(stage.write)
+                # Validate the published MLD1 from the real source and write
+                # the restored MLR1 to the stage only after full validation
+                # and true EOF.
+                loader = CompactPackReader(stage.write)
                 graph = loader.read(source, chunk_size)
                 stage.flush()
                 stage.seek(0)
-                verifier = RawBuilder()
-                rebuilt = verifier.read(stage, chunk_size)
+                # Read back the actual pending MLR1 with the raw grammar
+                # reader and compare length, whole-stream digest and count
+                # against the bytes the loader emitted.
+                verifier = CompactMlrVerify()
+                verified_count = verifier.read(stage, chunk_size)
                 length, digest = loader.restoration
-                if (verifier.offset, verifier.input_hash.hexdigest(), rebuilt.count) != (length, digest, graph.count):
+                if (verifier.offset, verifier.input_hash.hexdigest(), verified_count) != (
+                        length, digest, graph.count):
                     raise LexiconError('stage-verification')
             stage.flush()
             os.fsync(stage.fileno())
@@ -149,5 +161,7 @@ def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_si
 
 
 def summary(graph):
-    return {'words': graph.count, 'states': len(graph.states), 'edges': graph.edge_count,
+    states = graph.states
+    state_count = len(states) if isinstance(states, (tuple, list)) else states
+    return {'words': graph.count, 'states': state_count, 'edges': graph.edge_count,
             'word_bytes': graph.word_bytes, 'pack_sha256': graph.digest}

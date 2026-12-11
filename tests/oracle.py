@@ -1,7 +1,30 @@
 """Small independent reference routines for trusted fixtures and workloads."""
 import hashlib
+import random
 import struct
 import zlib
+
+
+SEED = 861307
+LOW_REUSE_WORDS = 2048
+LOW_REUSE_MLR_BYTES = 58241
+LOW_REUSE_MLD_BYTES = 415284
+LOW_REUSE_MLR_SHA256 = '844cb8bd49a6990fed90f9e8dcb212d6370a4728bc19be5208cf2ef9a77e4a6a'
+LOW_REUSE_MLD_FILE_SHA256 = 'fb2d24c85abd9bba6463fc3077591002580c888d7f6c809708c91b6a4c61eca1'
+LOW_REUSE_PACK_TRAILER = 'e17545c4f093a44377d31557714cebf10b4ed6c0b5cd20e36a1d7944f48aef01'
+
+
+def low_reuse_rows():
+    """Exact seed-861307 ``low-reuse`` rows (the shared/prefix RNG draws first)."""
+    rng = random.Random(SEED)
+    keys = set()
+    while len(keys) < LOW_REUSE_WORDS:
+        keys.add(rng.randbytes(rng.randrange(5, 33)))
+    return [(key, rng.getrandbits(64)) for key in sorted(keys)]
+
+
+def low_reuse_mlr():
+    return raw(low_reuse_rows())
 
 
 GOLDEN = bytes.fromhex(
