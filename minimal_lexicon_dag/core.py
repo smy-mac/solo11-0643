@@ -85,23 +85,37 @@ class Graph:
         if state_id is None:
             return
         path = bytearray(prefix)
-        stack = [(state_id, iter(self.states[state_id].edges))]
-        payload = self.states[state_id].payload
+        states = self.states
+        # Parallel integer stacks: one frame per active path node, with the
+        # next edge index.  The previous implementation carried a fresh
+        # iterator/tuple per traversed edge, which dominated expansion of a
+        # highly shared DAG (millions of short-lived objects); the traversal
+        # order and yielded records are unchanged because edges are stored in
+        # label-sorted order by every valid MLD1.
+        state_stack = [state_id]
+        edge_cursor = [0]
+        root_state = states[state_id]
+        payload = root_state.payload
         if payload is not None:
             yield bytes(path), payload
-        while stack:
-            edge = next(stack[-1][1], None)
-            if edge is None:
-                stack.pop()
-                if stack:
+        while state_stack:
+            state = states[state_stack[-1]]
+            edges = state.edges
+            cursor = edge_cursor[-1]
+            if cursor >= len(edges):
+                state_stack.pop()
+                edge_cursor.pop()
+                if state_stack:
                     path.pop()
                 continue
-            label, target = edge
+            label, target = edges[cursor]
+            edge_cursor[-1] = cursor + 1
             path.append(label)
-            state = self.states[target]
-            stack.append((target, iter(state.edges)))
-            if state.payload is not None:
-                yield bytes(path), state.payload
+            child = states[target]
+            if child.payload is not None:
+                yield bytes(path), child.payload
+            state_stack.append(target)
+            edge_cursor.append(0)
 
     @staticmethod
     def _validate_prefix(prefix, limit):

@@ -6,6 +6,7 @@ import os
 import stat
 
 from .core import BLOCK, LexiconError, PackLoader, RawBuilder
+from .reverse import encode_reversed
 
 
 @contextmanager
@@ -51,7 +52,7 @@ def _target(name, parent, source_info):
 
 def publish(mode, source, output, chunk_size=BLOCK, before_replace=None):
     """Transcode a stable source stream into a validated, atomic local output."""
-    if mode not in ('encode', 'decode'):
+    if mode not in ('encode', 'decode', 'reverse'):
         raise LexiconError('mode')
     directory, name = os.path.split(os.fspath(output))
     if name in ('', '.', '..') or name.startswith('.mld-'):
@@ -113,6 +114,22 @@ def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_si
                         restored.length != builder.offset or graph.count != built.count):
                     raise LexiconError('stage-verification')
                 digest = graph.digest
+            elif mode == 'reverse':
+                # Source is an MLD1: validate it, sort the byte-reversed
+                # table with bounded memory and run the frozen encoder into
+                # the stage.  The reload below independently verifies that
+                # the published pack is the canonical encoding of exactly
+                # the reversed table fed to that encoder.
+                info = encode_reversed(source, stage.write, chunk_size)
+                stage.flush()
+                stage.seek(0)
+                restored = _DigestSink()
+                graph = PackLoader(restored.write).read(stage, chunk_size)
+                if (restored.digest.digest() != info['input_digest'] or
+                        restored.length != info['input_length'] or
+                        graph.count != info['count']):
+                    raise LexiconError('stage-verification')
+                digest = graph.digest
             else:
                 loader = PackLoader(stage.write)
                 graph = loader.read(source, chunk_size)
@@ -151,3 +168,14 @@ def _publish_locked(mode, source, source_info, parent, name, temp_name, chunk_si
 def summary(graph):
     return {'words': graph.count, 'states': len(graph.states), 'edges': graph.edge_count,
             'word_bytes': graph.word_bytes, 'pack_sha256': graph.digest}
+
+
+def produce_reverse(source, output, chunk_size=BLOCK, before_replace=None):
+    """Publish the byte-reversed-key MLD1 built from a source MLD1.
+
+    Thin Python entry point for the ``reverse`` CLI command; see
+    :func:`publish` for the publication contract and
+    :mod:`minimal_lexicon_dag.reverse` for the conversion.
+    """
+    return publish('reverse', source, output, chunk_size=chunk_size,
+                   before_replace=before_replace)
