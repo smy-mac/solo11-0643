@@ -47,12 +47,44 @@ for word, payload in graph.iter_prefix(b'a', limit=8):
 
 文件发布依赖由调用者控制的本地父目录、稳定输入、文件系统原子替换及文件和目录 fsync。输出拒绝符号链接、非普通文件及同输入 inode。编码先重载暂存、恢复并核对原输入摘要和计数，解码用原始读取器复验暂存长度、摘要和计数。暂存核验、同步后才替换目标，最后同步父目录。替换前失败保留原目标。下次持锁时可回收归属明确的残留。若收到 `publication-unconfirmed`，用 `verify` 或独立 MLR1 读取和摘要检查当前目标。要确认断电后的目录持久性，还需文件系统支持目录同步并重新同步父目录。
 
+## 分片发行（MLC1 目录 + MLD1 分片）
+
+当一份完整 MLD1 超过工位的单片上限（硬上限每片完整文件 **131,072 字节**）或整份建图会触发状态预算时，可把一份有序 MLR1 制作成可分别移交的发行目录：
+
+```sh
+python3 -B -m minimal_lexicon_dag release-produce words.mlr -o release/
+python3 -B -m minimal_lexicon_dag release-info    release/catalog.mlc
+python3 -B -m minimal_lexicon_dag release-verify   release/catalog.mlc
+python3 -B -m minimal_lexicon_dag release-lookup   release/catalog.mlc 6162
+python3 -B -m minimal_lexicon_dag release-select   release/catalog.mlc 0
+python3 -B tools/catalog_tool.py dump release/catalog.mlc   # 仅用标准库的独立目录读取器
+```
+
+发行目录含 `catalog.mlc`（MLC1 格式：全量词数、源 MLR1 摘要、每片身份 SHA-256、字节长度、全局起始序号/词数、首尾词与段记录哈希）和 `shards/<name>.mld`。**每个分片都是现有 `verify`/`decode` 能独立接受的规范 MLD1**，承载原词表连续且互不重叠的词段；按目录顺序解码各片记录拼接与原 MLR1 字节完全相同。空词表交付为零片目录；任意字节词、零载荷与 `2^64-1` 载荷均保留。
+
+工位从可信渠道取得目录字节，装载目录不打开分片；调用方按需提供某一片的顺序字节流。查词按目录边界二分路由，**单次请求最多打开一个分片**；目录足以判定的未命中和序号越界不打开任何分片。分片读取请求每次 ≤ 64 KiB，单次调阅实际取字节合计 ≤ 131,073（含一个字节的超限尾部确认）。分片只有在身份、长度、EOF、完整 MLD1 校验、词段边界与词数全部一致后才出结果；缺片、截断、尾垃圾、被另一份合法 MLD1 替换、外层校验正确但图结构非法时返回 `unavailable`（CLI 退出码 4），与确定的 `absent` 区分，且不影响其他分片继续服务。
+
+```python
+from minimal_lexicon_dag import load_catalog, ReleaseView, DirectoryShardOpener, FetchMeter
+
+catalog = load_catalog(open('release/catalog.mlc', 'rb').read())   # 可信渠道字节
+view = ReleaseView(catalog, DirectoryShardOpener('release'))      # 构造时不打开分片
+meter = FetchMeter()
+outcome = view.lookup(b'ab', meter)          # status: found / absent / unavailable
+if outcome.found:
+    print(outcome.payload, outcome.shard, meter.bytes_read)
+row = view.select(0, meter)                 # 全词表零基序号 -> (word, payload)
+```
+
+制片先完整顺序读入并确认源 MLR1 合法结束（支持只能短读的流，切分结果与读取分块无关），再逐片构建、写入、读回校验；目录最后原子发布，是提交标记。源流尾部残缺或分片写入失败时，既有发行目录仍可使用。完整格式说明见 [`docs/release-format.md`](docs/release-format.md)，离线回归见 `tools/verify_shards.py`。
+
 ## 离线验收
 
 ```sh
 python3 -B -m unittest discover -s tests -v
 python3 -B tools/verify_baseline.py
 python3 -B tools/verify_baseline.py --report-dir /tmp/mld-report
+python3 -B tools/verify_shards.py --work-dir /tmp/mld-shard-work --report-dir /tmp/mld-shard-report
 ```
 
 验证工具在临时区编译检查并运行测试。测试包含手算黄金字节、独立词数组和朴素 trie、重算校验的非法制品、短 I/O 和真实发布子进程的强杀及重跑。固定负载以两个直接子进程并发执行，每轮六个完整制品组。一次预热、三次实测，以放行至最后完成查询的墙钟时长计算吞吐。RSS 由 `wait4` 对确切工作 PID 取生命周期峰值，报告实测进程中的最大单值。末行 JSON 内嵌全量测试 stdout/stderr，`--report-dir` 另存报告、摘要及测试日志。
